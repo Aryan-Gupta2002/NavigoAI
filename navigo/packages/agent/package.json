@@ -1,17 +1,29 @@
 {
   "name": "@repo/agent",
   "version": "1.0.0",
-  "description": "",
+  "description": "Reusable NavigoAI agent execution engine",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "check-types": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "node --test test/*.test.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "module",
   "dependencies": {
     "@repo/browser": "^1.0.0",
     "@repo/dom": "^1.0.0",
+    "@repo/shared": "*",
     "openai": "^7.27.0"
   }
 }
