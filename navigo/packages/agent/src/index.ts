@@ -1,27 +1,35 @@
-import { BrowserSession } from "@repo/browser";
-import { runAgent } from "./run-agent.js";
+/**
+ * Side-effect-free package entry point.
+ *
+ * Importing `@repo/agent` must not read `process.argv`, launch a browser,
+ * start a task, make an LLM request or require provider credentials. Those
+ * concerns live in `cli.ts` and in the caller that owns the browser lifecycle.
+ */
+export { runAgent } from "./run-agent.js";
+export type {
+  AgentLogger,
+  AgentOperationContext,
+  AgentOptions,
+  ActionExecutor,
+  ObservationProvider,
+} from "./run-agent.js";
 
-async function main(): Promise<void> {
-  const goal = process.argv.slice(2).join(" ");
+export {
+  BROWSER_ACTION_JSON_SCHEMA,
+  createOpenAiDecisionRequester,
+  decideAction,
+} from "./decide-action.js";
+export type {
+  DecideActionOptions,
+  DecisionRequest,
+  DecisionRequester,
+  DecisionResponse,
+  DecisionResult,
+  LlmDiagnostic,
+} from "./decide-action.js";
 
-  if (!goal) {
-    throw new Error("Please provide a goal.");
-  }
+export { AgentExecutionError, InvalidActionError } from "./errors.js";
+export type { AgentLlmConfig } from "./client.js";
+export { SYSTEM_PROMPT } from "./systemPrompt.js";
 
-  const session = new BrowserSession();
-
-  try {
-    await session.start();
-
-    const page = session.getPage();
-
-    await runAgent(page, goal);
-  } finally {
-    await session.close();
-  }
-}
-
-main().catch((error) => {
-  console.error("Agent failed:", error);
-  process.exit(1);
-});
+export * from "@repo/shared";
