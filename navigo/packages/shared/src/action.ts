@@ -7,10 +7,20 @@ import { z } from "zod";
  */
 export const ABSOLUTE_MAX_WAIT_MS = 10 * 60 * 1000;
 
+/** Practical ceiling for a single scroll action, in pixels. */
+export const ABSOLUTE_MAX_SCROLL_AMOUNT = 5_000;
+
 export function isAllowedNavigationUrl(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return false;
+    }
+    // Embedded credentials are never accepted from model-directed navigation.
+    if (url.username !== "" || url.password !== "") {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -35,7 +45,7 @@ const navigationUrlSchema = z
   .trim()
   .min(1)
   .refine(isAllowedNavigationUrl, {
-    message: "navigate requires an absolute http(s) URL",
+    message: "navigate requires an absolute http(s) URL without credentials",
   });
 const waitDurationSchema = z
   .number()
@@ -43,6 +53,34 @@ const waitDurationSchema = z
   .positive()
   .max(ABSOLUTE_MAX_WAIT_MS, {
     message: `durationMs must be <= ${ABSOLUTE_MAX_WAIT_MS}`,
+  });
+
+export const scrollDirectionSchema = z.enum(["up", "down", "left", "right"]);
+export type ScrollDirection = z.infer<typeof scrollDirectionSchema>;
+
+export const waitConditionSchema = z.enum([
+  "element_visible",
+  "element_hidden",
+  "text_visible",
+  "url_contains",
+  "dom_ready",
+]);
+export type WaitCondition = z.infer<typeof waitConditionSchema>;
+
+const scrollAmountSchema = z
+  .number()
+  .int()
+  .positive()
+  .max(ABSOLUTE_MAX_SCROLL_AMOUNT, {
+    message: `amount must be <= ${ABSOLUTE_MAX_SCROLL_AMOUNT}`,
+  });
+
+const waitTimeoutSchema = z
+  .number()
+  .int()
+  .positive()
+  .max(ABSOLUTE_MAX_WAIT_MS, {
+    message: `timeoutMs must be <= ${ABSOLUTE_MAX_WAIT_MS}`,
   });
 
 export const clickActionSchema = z.object({
@@ -75,22 +113,95 @@ export const waitActionSchema = z.object({
   reason: z.string().trim().min(1).max(500).optional(),
 });
 
-// Phase 2 integration point: condition-based waiting (selector, navigation,
-// page state) will be added as a separate action variant only after the browser
-// layer actually implements it. It is intentionally not advertised to the LLM
-// in Phase 1.
+export const scrollActionSchema = z.object({
+  type: z.literal("scroll"),
+  direction: scrollDirectionSchema,
+  amount: scrollAmountSchema.optional(),
+  index: indexSchema.optional(),
+});
+
+export const selectActionSchema = z
+  .object({
+    type: z.literal("select"),
+    index: indexSchema,
+    value: z.string().max(1_000).optional(),
+    label: z.string().trim().min(1).max(1_000).optional(),
+  })
+  .refine(
+    (action) =>
+      (action.value !== undefined ? 1 : 0) +
+        (action.label !== undefined ? 1 : 0) ===
+      1,
+    {
+      message: "select requires exactly one of value or label",
+    },
+  );
+
+export const waitForActionSchema = z
+  .object({
+    type: z.literal("wait_for"),
+    condition: waitConditionSchema,
+    index: indexSchema.optional(),
+    text: z.string().trim().min(1).max(2_000).optional(),
+    url: z.string().trim().min(1).max(2_000).optional(),
+    timeoutMs: waitTimeoutSchema,
+    reason: z.string().trim().min(1).max(500).optional(),
+  })
+  .refine(
+    (action) => {
+      switch (action.condition) {
+        case "element_visible":
+        case "element_hidden":
+          return (
+            action.index !== undefined &&
+            action.text === undefined &&
+            action.url === undefined
+          );
+        case "text_visible":
+          return (
+            action.text !== undefined &&
+            action.index === undefined &&
+            action.url === undefined
+          );
+        case "url_contains":
+          return (
+            action.url !== undefined &&
+            action.index === undefined &&
+            action.text === undefined
+          );
+        case "dom_ready":
+          return (
+            action.index === undefined &&
+            action.text === undefined &&
+            action.url === undefined
+          );
+      }
+    },
+    {
+      message: "wait_for condition-specific fields are invalid",
+    },
+  );
+
+export const hoverActionSchema = z.object({
+  type: z.literal("hover"),
+  index: indexSchema,
+});
 
 export const doneActionSchema = z.object({
   type: z.literal("done"),
   message: z.string().trim().min(1).max(4_000),
 });
 
-export const actionSchema = z.discriminatedUnion("type", [
+export const actionSchema = z.union([
   clickActionSchema,
   typeActionSchema,
   pressActionSchema,
   navigateActionSchema,
   waitActionSchema,
+  scrollActionSchema,
+  selectActionSchema,
+  waitForActionSchema,
+  hoverActionSchema,
   doneActionSchema,
 ]);
 
@@ -100,10 +211,23 @@ export type TypeAction = z.infer<typeof typeActionSchema>;
 export type PressAction = z.infer<typeof pressActionSchema>;
 export type NavigateAction = z.infer<typeof navigateActionSchema>;
 export type WaitAction = z.infer<typeof waitActionSchema>;
+export type ScrollAction = z.infer<typeof scrollActionSchema>;
+export type SelectAction = z.infer<typeof selectActionSchema>;
+export type WaitForAction = z.infer<typeof waitForActionSchema>;
+export type HoverAction = z.infer<typeof hoverActionSchema>;
 export type DoneAction = z.infer<typeof doneActionSchema>;
 
 /** Actions that the browser executor can actually perform. */
-export type ExecutableAction = Exclude<Action, WaitAction | DoneAction>;
+export type ExecutableAction = Exclude<
+  Action,
+  WaitAction | WaitForAction | DoneAction
+>;
+
+/** Actions that reference an element index in the latest observation. */
+export type IndexedAction = Extract<
+  Action,
+  { index: number }
+>;
 
 const rawActionSchema = z.object({
   type: z.string(),
@@ -114,6 +238,12 @@ const rawActionSchema = z.object({
   message: z.string().nullable().optional(),
   durationMs: z.number().nullable().optional(),
   reason: z.string().nullable().optional(),
+  direction: z.string().nullable().optional(),
+  amount: z.number().nullable().optional(),
+  value: z.string().nullable().optional(),
+  label: z.string().nullable().optional(),
+  condition: z.string().nullable().optional(),
+  timeoutMs: z.number().nullable().optional(),
 });
 
 export type ActionValidationResult =
@@ -124,9 +254,7 @@ function invalid(message: string): ActionValidationResult {
   return { ok: false, code: "INVALID_ACTION", message };
 }
 
-function firstIssueMessage(
-  result: z.ZodSafeParseResult<Action>,
-): string {
+function firstIssueMessage(result: z.ZodSafeParseResult<Action>): string {
   if (result.success) {
     return "";
   }
@@ -203,6 +331,65 @@ export function parseAction(input: unknown): ActionValidationResult {
       break;
     }
 
+    case "scroll": {
+      if (raw.direction == null || raw.direction.trim() === "") {
+        return invalid("scroll requires a direction.");
+      }
+      candidate = {
+        type: "scroll",
+        direction: raw.direction,
+        ...(raw.amount != null ? { amount: raw.amount } : {}),
+        ...(raw.index != null ? { index: raw.index } : {}),
+      };
+      break;
+    }
+
+    case "select": {
+      if (raw.index == null) {
+        return invalid("select requires an integer index.");
+      }
+      const hasValue = raw.value != null;
+      const hasLabel = raw.label != null;
+      if (hasValue === hasLabel) {
+        return invalid("select requires exactly one of value or label.");
+      }
+      candidate = {
+        type: "select",
+        index: raw.index,
+        ...(hasValue ? { value: raw.value } : { label: raw.label }),
+      };
+      break;
+    }
+
+    case "wait_for": {
+      if (raw.condition == null || raw.condition.trim() === "") {
+        return invalid("wait_for requires a condition.");
+      }
+      if (raw.timeoutMs == null) {
+        return invalid("wait_for requires a timeoutMs value.");
+      }
+      candidate = {
+        type: "wait_for",
+        condition: raw.condition,
+        timeoutMs: raw.timeoutMs,
+        ...(raw.index != null ? { index: raw.index } : {}),
+        ...(raw.text != null ? { text: raw.text } : {}),
+        ...(raw.url != null ? { url: raw.url } : {}),
+        ...(raw.reason != null && raw.reason.trim() !== ""
+          ? { reason: raw.reason }
+          : {}),
+      };
+      break;
+    }
+
+    case "hover": {
+      if (raw.index == null) {
+        return invalid("hover requires an integer index.");
+      }
+      candidate = { type: "hover", index: raw.index };
+      break;
+    }
+
     case "done": {
       if (raw.message == null || raw.message.trim() === "") {
         return invalid("done requires a non-empty completion message.");
@@ -230,6 +417,28 @@ export type ActionSummary =
   | { type: "press"; index: number; key: string }
   | { type: "navigate"; url: string }
   | { type: "wait"; durationMs: number; reason: string | null }
+  | {
+      type: "scroll";
+      direction: ScrollDirection;
+      amount: number | null;
+      index: number | null;
+    }
+  | {
+      type: "select";
+      index: number;
+      valueLength: number | null;
+      labelLength: number | null;
+    }
+  | {
+      type: "wait_for";
+      condition: WaitCondition;
+      index: number | null;
+      textLength: number | null;
+      urlLength: number | null;
+      timeoutMs: number;
+      reason: string | null;
+    }
+  | { type: "hover"; index: number }
   | { type: "done"; message: string };
 
 /**
@@ -256,6 +465,32 @@ export function summarizeAction(action: Action): ActionSummary {
         durationMs: action.durationMs,
         reason: action.reason ?? null,
       };
+    case "scroll":
+      return {
+        type: "scroll",
+        direction: action.direction,
+        amount: action.amount ?? null,
+        index: action.index ?? null,
+      };
+    case "select":
+      return {
+        type: "select",
+        index: action.index,
+        valueLength: action.value === undefined ? null : action.value.length,
+        labelLength: action.label === undefined ? null : action.label.length,
+      };
+    case "wait_for":
+      return {
+        type: "wait_for",
+        condition: action.condition,
+        index: action.index ?? null,
+        textLength: action.text === undefined ? null : action.text.length,
+        urlLength: action.url === undefined ? null : action.url.length,
+        timeoutMs: action.timeoutMs,
+        reason: action.reason ?? null,
+      };
+    case "hover":
+      return { type: "hover", index: action.index };
     case "done":
       return {
         type: "done",
@@ -289,6 +524,22 @@ export function actionSignature(action: Action): string {
     }
     case "wait":
       return `wait:${action.durationMs}`;
+    case "scroll":
+      return `scroll:${action.direction}:${action.amount ?? "viewport"}:${
+        action.index ?? "page"
+      }`;
+    case "select":
+      return `select:${action.index}:${
+        action.value !== undefined
+          ? `value:${action.value}`
+          : `label:${action.label ?? ""}`
+      }`;
+    case "wait_for":
+      return `wait_for:${action.condition}:${action.index ?? ""}:${
+        action.text ?? ""
+      }:${action.url ?? ""}:${action.timeoutMs}`;
+    case "hover":
+      return `hover:${action.index}`;
     case "done":
       return `done:${action.message}`;
   }

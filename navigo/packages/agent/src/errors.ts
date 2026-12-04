@@ -1,4 +1,8 @@
-import type { AgentErrorCode, AgentErrorInfo } from "@repo/shared";
+import {
+  ActionExecutionError,
+  type AgentErrorCode,
+  type AgentErrorInfo,
+} from "@repo/shared";
 
 export interface AgentExecutionErrorOptions {
   retryable?: boolean;
@@ -53,6 +57,14 @@ export function toAgentErrorInfo(
       code: error.code,
       message: describeError(error),
       recoverable,
+    };
+  }
+
+  if (error instanceof ActionExecutionError) {
+    return {
+      code: error.code,
+      message: describeError(error),
+      recoverable: error.recoverable,
     };
   }
 

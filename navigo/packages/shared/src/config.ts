@@ -25,6 +25,28 @@ export interface ExecutionLimits {
   repeatedActionThreshold: number;
   /** Consecutive blocked loops before the execution fails. */
   maxRepeatedActionBlocks: number;
+  /** Maximum interactive elements included in one observation. */
+  maxObservedElements: number;
+  /** Maximum characters of extracted page text. */
+  maxPageTextChars: number;
+  /** Maximum characters per ordinary element text field. */
+  maxElementTextChars: number;
+  /** Maximum options extracted from a native select control. */
+  maxSelectOptions: number;
+  /** Practical maximum for one scroll action, in pixels. */
+  maxScrollAmountPx: number;
+  /** Maximum bounded post-action DOM settling window. */
+  maxSettleMs: number;
+  /** Polling interval used by condition waiting. */
+  waitPollIntervalMs: number;
+  /** Minimum interval between screenshot captures. */
+  screenshotMinIntervalMs: number;
+  /** Maximum accepted screenshot byte size. */
+  screenshotMaxBytes: number;
+  /** Timeout applied to a single screenshot capture. */
+  screenshotTimeoutMs: number;
+  /** Maximum time the agent awaits the screenshot callback. */
+  screenshotCallbackTimeoutMs: number;
 }
 
 export const DEFAULT_EXECUTION_LIMITS: Readonly<ExecutionLimits> = {
@@ -39,6 +61,17 @@ export const DEFAULT_EXECUTION_LIMITS: Readonly<ExecutionLimits> = {
   maxHistorySteps: 8,
   repeatedActionThreshold: 3,
   maxRepeatedActionBlocks: 2,
+  maxObservedElements: 200,
+  maxPageTextChars: 12_000,
+  maxElementTextChars: 300,
+  maxSelectOptions: 50,
+  maxScrollAmountPx: 5_000,
+  maxSettleMs: 1_500,
+  waitPollIntervalMs: 250,
+  screenshotMinIntervalMs: 1_000,
+  screenshotMaxBytes: 2 * 1024 * 1024,
+  screenshotTimeoutMs: 3_000,
+  screenshotCallbackTimeoutMs: 5_000,
 };
 
 function positiveInteger(value: number, fallback: number): number {
@@ -101,6 +134,51 @@ export function resolveExecutionLimits(
     maxRepeatedActionBlocks: positiveInteger(
       overrides?.maxRepeatedActionBlocks ?? defaults.maxRepeatedActionBlocks,
       defaults.maxRepeatedActionBlocks,
+    ),
+    maxObservedElements: positiveInteger(
+      overrides?.maxObservedElements ?? defaults.maxObservedElements,
+      defaults.maxObservedElements,
+    ),
+    maxPageTextChars: positiveInteger(
+      overrides?.maxPageTextChars ?? defaults.maxPageTextChars,
+      defaults.maxPageTextChars,
+    ),
+    maxElementTextChars: positiveInteger(
+      overrides?.maxElementTextChars ?? defaults.maxElementTextChars,
+      defaults.maxElementTextChars,
+    ),
+    maxSelectOptions: positiveInteger(
+      overrides?.maxSelectOptions ?? defaults.maxSelectOptions,
+      defaults.maxSelectOptions,
+    ),
+    maxScrollAmountPx: positiveInteger(
+      overrides?.maxScrollAmountPx ?? defaults.maxScrollAmountPx,
+      defaults.maxScrollAmountPx,
+    ),
+    maxSettleMs: nonNegativeInteger(
+      overrides?.maxSettleMs ?? defaults.maxSettleMs,
+      defaults.maxSettleMs,
+    ),
+    waitPollIntervalMs: positiveInteger(
+      overrides?.waitPollIntervalMs ?? defaults.waitPollIntervalMs,
+      defaults.waitPollIntervalMs,
+    ),
+    screenshotMinIntervalMs: nonNegativeInteger(
+      overrides?.screenshotMinIntervalMs ?? defaults.screenshotMinIntervalMs,
+      defaults.screenshotMinIntervalMs,
+    ),
+    screenshotMaxBytes: positiveInteger(
+      overrides?.screenshotMaxBytes ?? defaults.screenshotMaxBytes,
+      defaults.screenshotMaxBytes,
+    ),
+    screenshotTimeoutMs: positiveInteger(
+      overrides?.screenshotTimeoutMs ?? defaults.screenshotTimeoutMs,
+      defaults.screenshotTimeoutMs,
+    ),
+    screenshotCallbackTimeoutMs: positiveInteger(
+      overrides?.screenshotCallbackTimeoutMs ??
+        defaults.screenshotCallbackTimeoutMs,
+      defaults.screenshotCallbackTimeoutMs,
     ),
   };
 }
