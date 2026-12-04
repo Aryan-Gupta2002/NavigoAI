@@ -1,6 +1,6 @@
 import type { Page } from "playwright";
 import { extractDOM } from "@repo/dom";
-import { executeAction } from "@repo/browser";
+import { captureScreenshot, executeAction, waitForCondition } from "@repo/browser";
 import {
   DEFAULT_LLM_MODEL,
   actionSignature,
@@ -19,6 +19,10 @@ import {
   type AuthorizationHandler,
   type ExecutableAction,
   type ExecutionLimits,
+  type ObservationBounds,
+  type ScreenshotHandler,
+  type WaitConditionSummary,
+  type WaitForAction,
 } from "@repo/shared";
 import { raceWithTimeout, sleep } from "./async.js";
 import { resolveLlmConfig, type AgentLlmConfig } from "./client.js";
@@ -53,6 +57,16 @@ export interface AgentLogger {
 export interface AgentOperationContext {
   signal: AbortSignal;
   timeoutMs: number;
+  /** Latest observation, including the private target registry. */
+  observation?: AgentObservation;
+  /** Indices actually included in the model-facing observation context. */
+  visibleIndices?: ReadonlySet<number>;
+  /** Bounds applied by the default observation provider. */
+  observationLimits?: ObservationBounds;
+  /** Bounded post-action settling ceiling. */
+  settleMs?: number;
+  maxScrollAmountPx?: number;
+  maxElementTextChars?: number;
 }
 
 export type ObservationProvider = (
@@ -80,6 +94,8 @@ export interface AgentOptions {
   execute?: ActionExecutor;
   /** Optional authorization gate for consequential actions. */
   authorizeAction?: AuthorizationHandler;
+  /** Optional screenshot consumer. Screenshots are captured only when set. */
+  onScreenshot?: ScreenshotHandler;
   logger?: AgentLogger;
   /** Clock override used by tests. */
   now?: () => number;
@@ -110,20 +126,31 @@ const defaultLogger: AgentLogger = {
 };
 
 const defaultObserve: ObservationProvider = async (page, context) => {
+  const operation = (async () => {
+    const dom = await extractDOM(page, {
+      bounds: context.observationLimits,
+    });
+    let url: string | null = null;
+    try {
+      url = page.url();
+    } catch {
+      url = null;
+    }
+    return { ...dom, url };
+  })();
+
   const outcome = await raceWithTimeout(
-    (async () => {
-      const dom = await extractDOM(page);
-      let url: string | null = null;
-      try {
-        url = page.url();
-      } catch {
-        url = null;
-      }
-      return { ...dom, url };
-    })(),
+    operation,
     context.timeoutMs,
     context.signal,
   );
+
+  if (outcome.status !== "done") {
+    // The underlying extraction cannot be aborted. Release any late handles.
+    operation
+      .then((observation) => observation.registry?.dispose())
+      .catch(() => {});
+  }
 
   if (outcome.status === "aborted") {
     throw new AgentExecutionError(
@@ -145,7 +172,15 @@ const defaultObserve: ObservationProvider = async (page, context) => {
 
 const defaultExecute: ActionExecutor = async (page, action, context) => {
   const outcome = await raceWithTimeout(
-    executeAction(page, action, { timeoutMs: context.timeoutMs }),
+    executeAction(page, action, {
+      timeoutMs: context.timeoutMs,
+      signal: context.signal,
+      targets: context.observation?.registry,
+      visibleIndices: context.visibleIndices,
+      settleMs: context.settleMs,
+      maxScrollAmountPx: context.maxScrollAmountPx,
+      maxElementTextChars: context.maxElementTextChars,
+    }),
     context.timeoutMs + 1_000,
     context.signal,
   );
@@ -323,8 +358,86 @@ function isLoopProne(action: Action): action is ExecutableAction {
     action.type === "click" ||
     action.type === "type" ||
     action.type === "press" ||
-    action.type === "navigate"
+    action.type === "navigate" ||
+    action.type === "scroll" ||
+    action.type === "select" ||
+    action.type === "hover"
   );
+}
+
+function summarizeWaitCondition(
+  action: WaitForAction,
+  timeoutMs: number,
+): WaitConditionSummary {
+  return {
+    condition: action.condition,
+    index: action.index ?? null,
+    textLength: action.text === undefined ? null : action.text.length,
+    urlLength: action.url === undefined ? null : action.url.length,
+    timeoutMs,
+  };
+}
+
+const CONSEQUENTIAL_CLICK_PATTERNS: RegExp[] = [
+  /\bbuy\s+now\b/i,
+  /\bpurchase\b/i,
+  /\bpay\s+now\b/i,
+  /\bcheckout\b/i,
+  /\bplace\s+order\b/i,
+  /\bconfirm\s+(order|purchase|payment)\b/i,
+  /\bdelete\s+account\b/i,
+  /\bdelete\s+permanently\b/i,
+  /\btransfer\s+(funds|money)\b/i,
+  /\bwithdraw\s+(funds|cash)\b/i,
+  /\bsend\s+money\b/i,
+  /\bcomplete\s+purchase\b/i,
+  /\bsubscribe\s+now\b/i,
+];
+
+/**
+ * Conservative, documented heuristic for Phase 2. It blocks only obvious
+ * financial/destructive clicks when no approval handler exists. It is not a
+ * complete consequential-action classifier.
+ */
+function findUnapprovedConsequentialAction(
+  action: Action,
+  observation: AgentObservation,
+): string | null {
+  if (action.type !== "click") {
+    return null;
+  }
+
+  const element = observation.elements.find(
+    (candidate) => candidate.index === action.index,
+  );
+  if (!element) {
+    return null;
+  }
+
+  const label = [
+    element.accessibleName,
+    element.text,
+    element.value,
+  ]
+    .filter((value): value is string => Boolean(value))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!label) {
+    return null;
+  }
+
+  for (const pattern of CONSEQUENTIAL_CLICK_PATTERNS) {
+    if (pattern.test(label)) {
+      return `The proposed click appears consequential ("${label.slice(
+        0,
+        120,
+      )}") and no approval handler is configured.`;
+    }
+  }
+
+  return null;
 }
 
 function countEquivalentRecentSteps(
@@ -414,7 +527,9 @@ export async function runAgent(
   let consecutiveBlocks = 0;
   let usage: AgentUsage | undefined;
   let lastObservationContext: AgentObservation | undefined;
+  let previousObservation: AgentObservation | undefined;
   let lastObservationTruncated = false;
+  let lastScreenshotAt = Number.NEGATIVE_INFINITY;
 
   const diagnostic = (info: LlmDiagnostic): void => {
     logger.debug?.("llm request", {
@@ -430,6 +545,49 @@ export async function runAgent(
       ...(info.errorCode ? { errorCode: info.errorCode } : {}),
       ...(info.retryInMs !== undefined ? { retryInMs: info.retryInMs } : {}),
     });
+  };
+
+  const maybeCaptureScreenshot = async (step: number): Promise<void> => {
+    if (!options.onScreenshot || guard.signal.aborted) {
+      return;
+    }
+
+    const current = now();
+    if (current - lastScreenshotAt < limits.screenshotMinIntervalMs) {
+      return;
+    }
+    lastScreenshotAt = current;
+
+    try {
+      const screenshot = await captureScreenshot(page, {
+        step,
+        maxBytes: limits.screenshotMaxBytes,
+        timeoutMs: limits.screenshotTimeoutMs,
+        signal: guard.signal,
+      });
+
+      if (guard.signal.aborted) {
+        return;
+      }
+
+      const outcome = await raceWithTimeout(
+        Promise.resolve(options.onScreenshot(screenshot)),
+        limits.screenshotCallbackTimeoutMs,
+        guard.signal,
+      );
+
+      if (outcome.status === "timeout") {
+        logger.warn?.("Screenshot callback timed out.", { step });
+      }
+    } catch (error) {
+      if (guard.signal.aborted) {
+        return;
+      }
+      logger.warn?.("Screenshot capture failed.", {
+        step,
+        error: describeError(error),
+      });
+    }
   };
 
   const makeResult = (
@@ -567,6 +725,12 @@ export async function runAgent(
         observation = await observe(page, {
           signal: guard.signal,
           timeoutMs: limits.observationTimeoutMs,
+          observationLimits: {
+            maxElements: limits.maxObservedElements,
+            maxPageTextChars: limits.maxPageTextChars,
+            maxElementTextChars: limits.maxElementTextChars,
+            maxSelectOptions: limits.maxSelectOptions,
+          },
         });
       } catch (error) {
         const stopped = finishIfStopped();
@@ -581,6 +745,13 @@ export async function runAgent(
         );
       }
 
+      if (
+        previousObservation?.registry &&
+        previousObservation.registry !== observation.registry
+      ) {
+        await previousObservation.registry.dispose().catch(() => {});
+      }
+      previousObservation = observation;
       lastObservationContext = observation;
       const fingerprint = observationFingerprint(observation);
 
@@ -592,6 +763,7 @@ export async function runAgent(
         limits,
         decisionStep: step,
       });
+      const visibleIndices = new Set(built.observation.includedIndices);
 
       lastObservationTruncated = built.observation.truncated;
 
@@ -602,7 +774,11 @@ export async function runAgent(
         url: observation.url ? redactUrl(observation.url) : null,
         elementCount: observation.elements.length,
         truncated: built.observation.truncated,
+        pageTextLength: observation.pageText?.length ?? 0,
+        frameCount: observation.frameCount ?? 1,
       });
+
+      await maybeCaptureScreenshot(step);
 
       decisionSteps = step;
 
@@ -766,6 +942,119 @@ export async function runAgent(
         continue;
       }
 
+      if (action.type === "wait_for") {
+        if (action.timeoutMs > limits.maxWaitMs) {
+          const message = `Requested condition wait of ${action.timeoutMs} ms exceeds the maximum of ${limits.maxWaitMs} ms.`;
+          history.push({
+            step,
+            actionSummary: formatActionForHistory(action),
+            signature: null,
+            outcome: "invalid",
+            error: message,
+            observationFingerprint: fingerprint,
+          });
+          emitter.emit({
+            type: "recoverable_error",
+            step,
+            error: {
+              code: "ACTION_INVALID",
+              message,
+              recoverable: true,
+            },
+            action: summarizeAction(action),
+          });
+          continue;
+        }
+
+        const remaining = guard.remainingMs();
+        if (remaining <= 0) {
+          return finishStopped("timeout");
+        }
+
+        const effectiveTimeoutMs = Math.min(action.timeoutMs, remaining);
+        const condition = summarizeWaitCondition(action, effectiveTimeoutMs);
+        const reason = action.reason ?? null;
+
+        emitter.emit({
+          type: "waiting_started",
+          step,
+          durationMs: effectiveTimeoutMs,
+          requestedDurationMs: action.timeoutMs,
+          reason,
+          condition,
+        });
+
+        const waitStarted = now();
+        const waitOutcome = await waitForCondition(page, action, {
+          registry: observation.registry,
+          visibleIndices,
+          signal: guard.signal,
+          pollIntervalMs: limits.waitPollIntervalMs,
+          timeoutMs: effectiveTimeoutMs,
+          maxElementTextChars: limits.maxElementTextChars,
+        });
+        const waitedMs = Math.max(0, now() - waitStarted);
+        waitingMs += waitedMs;
+
+        if (waitOutcome.status === "aborted") {
+          return finishStopped(guard.reason ?? "cancelled");
+        }
+
+        if (waitOutcome.status === "browser_closed") {
+          return finishFailed(
+            "failed",
+            "BROWSER_CLOSED",
+            waitOutcome.message,
+          );
+        }
+
+        if (waitOutcome.status === "timeout") {
+          const stoppedDuringConditionWait = finishIfStopped();
+          if (stoppedDuringConditionWait) {
+            return stoppedDuringConditionWait;
+          }
+
+          history.push({
+            step,
+            actionSummary: formatActionForHistory(action),
+            signature: null,
+            outcome: "failed",
+            error: waitOutcome.message,
+            observationFingerprint: fingerprint,
+          });
+          emitter.emit({
+            type: "recoverable_error",
+            step,
+            error: {
+              code: "CONDITION_TIMEOUT",
+              message: waitOutcome.message,
+              recoverable: true,
+            },
+            action: summarizeAction(action),
+          });
+          continue;
+        }
+
+        emitter.emit({
+          type: "waiting_completed",
+          step,
+          durationMs: waitedMs,
+          reason,
+          condition,
+          satisfied: true,
+        });
+
+        history.push({
+          step,
+          actionSummary: formatActionForHistory(action),
+          signature: null,
+          outcome: "waited",
+          observationFingerprint: fingerprint,
+        });
+
+        continue;
+      }
+
       const signature = actionSignature(action);
 
       if (
@@ -807,6 +1096,34 @@ export async function runAgent(
       }
 
       consecutiveBlocks = 0;
+
+      if (!options.authorizeAction) {
+        const consequential = findUnapprovedConsequentialAction(
+          action,
+          observation,
+        );
+        if (consequential) {
+          history.push({
+            step,
+            actionSummary: formatActionForHistory(action),
+            signature,
+            outcome: "blocked",
+            error: consequential,
+            observationFingerprint: fingerprint,
+          });
+          emitter.emit({
+            type: "recoverable_error",
+            step,
+            error: {
+              code: "AUTHORIZATION_DENIED",
+              message: consequential,
+              recoverable: true,
+            },
+            action: summarizeAction(action),
+          });
+          continue;
+        }
+      }
 
       if (options.authorizeAction) {
         let approval;
@@ -878,6 +1195,11 @@ export async function runAgent(
         await execute(page, executable, {
           signal: guard.signal,
           timeoutMs: limits.actionTimeoutMs,
+          observation,
+          visibleIndices,
+          settleMs: limits.maxSettleMs,
+          maxScrollAmountPx: limits.maxScrollAmountPx,
+          maxElementTextChars: limits.maxElementTextChars,
         });
 
         const durationMs = Math.max(0, now() - actionStartedAt);
@@ -942,5 +1264,8 @@ export async function runAgent(
     );
   } finally {
     guard.dispose();
+    if (previousObservation?.registry) {
+      await previousObservation.registry.dispose().catch(() => {});
+    }
   }
 }

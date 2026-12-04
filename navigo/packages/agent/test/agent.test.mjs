@@ -107,11 +107,21 @@ async function run(options) {
   });
 }
 
-test("shared contracts import and validate actions", () => {  const valid = [
+test("shared contracts import and validate actions", () => {
+  const valid = [
     { type: "click", index: 0 },
     { type: "type", index: 1, text: "hello" },
     { type: "press", index: 1, key: "Enter" },
+    { type: "hover", index: 2 },
     { type: "navigate", url: "https://example.com/page" },
+    { type: "scroll", direction: "down", amount: 500 },
+    { type: "scroll", direction: "right", index: 3 },
+    { type: "select", index: 4, value: "us" },
+    { type: "select", index: 4, label: "United States" },
+    { type: "wait_for", condition: "element_visible", index: 0, timeoutMs: 2000 },
+    { type: "wait_for", condition: "text_visible", text: "Welcome", timeoutMs: 2000 },
+    { type: "wait_for", condition: "url_contains", url: "/dashboard", timeoutMs: 2000 },
+    { type: "wait_for", condition: "dom_ready", timeoutMs: 2000 },
     { type: "wait", durationMs: 120000, reason: "video playback" },
     { type: "done", message: "finished" },
   ];
@@ -122,7 +132,15 @@ test("shared contracts import and validate actions", () => {  const valid = [
   }
 
   const invalid = [
-    { type: "hover", index: 0 },
+    { type: "hover", index: null },
+    { type: "scroll" },
+    { type: "scroll", direction: "sideways" },
+    { type: "select", index: 4 },
+    { type: "select", index: 4, value: "us", label: "United States" },
+    { type: "wait_for", condition: "element_visible", timeoutMs: 1000 },
+    { type: "wait_for", condition: "text_visible", timeoutMs: 1000 },
+    { type: "wait_for", condition: "url_contains", timeoutMs: 1000 },
+    { type: "wait_for", condition: "dom_ready" },
     { type: "click" },
     { type: "click", index: null },
     { type: "click", index: -1 },

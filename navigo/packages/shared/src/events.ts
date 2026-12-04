@@ -1,4 +1,4 @@
-import type { Action, ActionSummary } from "./action.js";
+import type { Action, ActionSummary, WaitCondition } from "./action.js";
 import type { AgentErrorInfo, AgentFailureStatus } from "./result.js";
 
 export type AgentEventType =
@@ -38,6 +38,8 @@ export interface ObservationEvent extends AgentEventBase {
   url: string | null;
   elementCount: number;
   truncated: boolean;
+  pageTextLength?: number;
+  frameCount?: number;
 }
 
 export interface DecisionRequestedEvent extends AgentEventBase {
@@ -73,6 +75,18 @@ export interface ActionFailedEvent extends AgentEventBase {
   durationMs: number;
 }
 
+/**
+ * Event-safe description of a condition wait. Text and URL targets are
+ * represented by lengths so page content is not duplicated into events.
+ */
+export interface WaitConditionSummary {
+  condition: WaitCondition;
+  index: number | null;
+  textLength: number | null;
+  urlLength: number | null;
+  timeoutMs: number;
+}
+
 export interface WaitingStartedEvent extends AgentEventBase {
   type: "waiting_started";
   /** Effective duration after clamping to the remaining budget. */
@@ -80,12 +94,17 @@ export interface WaitingStartedEvent extends AgentEventBase {
   /** Duration originally requested by the model. */
   requestedDurationMs: number;
   reason: string | null;
+  /** Present only for condition-based waits. */
+  condition?: WaitConditionSummary;
 }
 
 export interface WaitingCompletedEvent extends AgentEventBase {
   type: "waiting_completed";
   durationMs: number;
   reason: string | null;
+  /** Present only for condition-based waits that were satisfied. */
+  condition?: WaitConditionSummary;
+  satisfied?: boolean;
 }
 
 export interface RecoverableErrorEvent extends AgentEventBase {
@@ -165,10 +184,9 @@ export interface AuthorizationRequest {
 }
 
 /**
- * Phase 1 integration boundary for the future backend approval workflow.
- * When absent the engine does not fabricate approval; it simply runs without an
- * approval gate. The backend will supply a real handler before enabling
- * consequential actions.
+ * Integration boundary for the future backend approval workflow. When absent
+ * the engine applies conservative heuristics and refuses clearly consequential
+ * actions rather than fabricating approval.
  */
 export type AuthorizationHandler = (
   request: AuthorizationRequest,

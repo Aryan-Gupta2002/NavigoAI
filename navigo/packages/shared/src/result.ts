@@ -14,6 +14,11 @@ export type AgentErrorCode =
   | "CANCELLED"
   | "EXECUTION_TIMEOUT"
   | "MAX_STEPS_EXCEEDED"
+  | "STALE_ELEMENT"
+  | "TARGET_NOT_FOUND"
+  | "CONDITION_TIMEOUT"
+  | "BROWSER_CLOSED"
+  | "NETWORK_BLOCKED"
   | "UNEXPECTED_ERROR";
 
 export interface AgentErrorInfo {
@@ -49,8 +54,8 @@ export interface AgentObservationSummary {
 
 /**
  * Structured, terminal execution result. `completion.reportedByModel` reflects
- * a model `done` decision; `completion.verified` is always false in Phase 1
- * because real-world outcomes are not independently verified.
+ * a model `done` decision; `completion.verified` is always false because
+ * real-world outcomes are not independently verified.
  */
 export interface AgentResult {
   status: AgentStatus;
@@ -70,4 +75,24 @@ export interface AgentResult {
   lastObservation: AgentObservationSummary | null;
   usage?: AgentUsage;
   error?: AgentErrorInfo;
+}
+
+/**
+ * Structured, recoverable browser/DOM failure. Messages must remain safe to
+ * surface (no credentials, headers or raw page HTML).
+ */
+export class ActionExecutionError extends Error {
+  readonly code: AgentErrorCode;
+  readonly recoverable: boolean;
+
+  constructor(
+    code: AgentErrorCode,
+    message: string,
+    recoverable = true,
+  ) {
+    super(message);
+    this.name = "ActionExecutionError";
+    this.code = code;
+    this.recoverable = recoverable;
+  }
 }

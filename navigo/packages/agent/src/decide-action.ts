@@ -29,7 +29,18 @@ export const BROWSER_ACTION_JSON_SCHEMA = {
   properties: {
     type: {
       type: "string",
-      enum: ["click", "type", "press", "navigate", "wait", "done"],
+      enum: [
+        "click",
+        "type",
+        "press",
+        "navigate",
+        "wait",
+        "wait_for",
+        "scroll",
+        "select",
+        "hover",
+        "done",
+      ],
     },
     index: { type: ["integer", "null"] },
     text: { type: ["string", "null"] },
@@ -38,6 +49,25 @@ export const BROWSER_ACTION_JSON_SCHEMA = {
     message: { type: ["string", "null"] },
     durationMs: { type: ["integer", "null"] },
     reason: { type: ["string", "null"] },
+    direction: {
+      type: ["string", "null"],
+      enum: ["up", "down", "left", "right", null],
+    },
+    amount: { type: ["integer", "null"] },
+    value: { type: ["string", "null"] },
+    label: { type: ["string", "null"] },
+    condition: {
+      type: ["string", "null"],
+      enum: [
+        "element_visible",
+        "element_hidden",
+        "text_visible",
+        "url_contains",
+        "dom_ready",
+        null,
+      ],
+    },
+    timeoutMs: { type: ["integer", "null"] },
   },
   required: [
     "type",
@@ -48,6 +78,12 @@ export const BROWSER_ACTION_JSON_SCHEMA = {
     "message",
     "durationMs",
     "reason",
+    "direction",
+    "amount",
+    "value",
+    "label",
+    "condition",
+    "timeoutMs",
   ],
   additionalProperties: false,
 } as const;

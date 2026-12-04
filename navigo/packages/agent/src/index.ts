@@ -13,6 +13,7 @@ export type {
   ActionExecutor,
   ObservationProvider,
 } from "./run-agent.js";
+export type { AgentObservation } from "./context.js";
 
 export {
   BROWSER_ACTION_JSON_SCHEMA,
