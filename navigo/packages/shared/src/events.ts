@@ -181,6 +181,8 @@ export interface AuthorizationRequest {
   goal: string;
   step: number;
   action: Action;
+  /** True only when the engine's current consequential-action policy requires user approval. */
+  requiresApproval: boolean;
 }
 
 /**

@@ -1128,10 +1128,15 @@ export async function runAgent(
       if (options.authorizeAction) {
         let approval;
         try {
+          const approvalReason = findUnapprovedConsequentialAction(
+            action,
+            observation,
+          );
           approval = await options.authorizeAction({
             goal: trimmedGoal,
             step,
             action,
+            requiresApproval: approvalReason !== null,
           });
         } catch (error) {
           const stoppedDuringApproval = finishIfStopped();
