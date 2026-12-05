@@ -53,8 +53,10 @@ export interface TaskRepository {
   listScreenshots(): Promise<StoredScreenshot[]>;
   deleteScreenshot(taskId: string, screenshotId: string): Promise<void>;
   /**
-   * Optional notification used to release in-memory indexes when a task and its
-   * retained history are deleted. Database implementations may omit this.
+   * Optional notification used to release in-memory indexes and reclaim
+   * external artifacts when a task and its retained history are deleted.
+   * Listeners run before screenshot metadata is discarded so they can resolve
+   * physical file names. Database implementations may omit this.
    */
-  onTaskEvicted?(listener: (taskId: string) => void): void;
+  onTaskEvicted?(listener: (taskId: string) => void | Promise<void>): void;
 }

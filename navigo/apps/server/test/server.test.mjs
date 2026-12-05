@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { rm } from "node:fs/promises";
+import { rm, mkdir, stat } from "node:fs/promises";
+import path from "node:path";
 
 import { BrowserSession, DEFAULT_NETWORK_POLICY } from "@repo/browser";
 import { runAgent } from "@repo/agent";
 import { InMemoryTaskRepository } from "../dist/memory-repository.js";
 import { EventHub } from "../dist/event-hub.js";
+import { ScreenshotStore } from "../dist/screenshot-store.js";
 import { TaskManager } from "../dist/task-manager.js";
 import { loadServerConfig } from "../dist/config.js";
 import { createServerApp } from "../dist/app.js";
@@ -266,6 +268,15 @@ async function waitForTaskStatus(manager, taskId, expected, timeout = 5000) {
     `task ${taskId} to reach ${wanted.join("|")}`,
     timeout,
   );
+}
+
+async function fileExists(filePath) {
+  try {
+    await stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function getFreePort() {
@@ -996,6 +1007,76 @@ describe("SSE events", () => {
     });
   });
 
+  test("terminal snapshot and terminal event persist atomically for reconnects", async () => {
+    class ObservingRepository extends InMemoryTaskRepository {
+      constructor() {
+        super();
+        this.nonAtomicTerminalWrites = [];
+        this.atomicTerminalWrites = [];
+      }
+
+      async updateTask(task) {
+        if (["completed", "failed", "cancelled"].includes(task.status)) {
+          this.nonAtomicTerminalWrites.push(task.id);
+        }
+        return super.updateTask(task);
+      }
+
+      async updateTaskWithEvent(task, event) {
+        if (["completed", "failed", "cancelled"].includes(task.status)) {
+          this.atomicTerminalWrites.push({ task, event });
+        }
+        return super.updateTaskWithEvent(task, event);
+      }
+    }
+
+    const repository = new ObservingRepository();
+    await withHarness(5085, { repository }, async (harness) => {
+      const task = await harness.manager.createTask("Terminal atomicity");
+      const final = await waitForTaskStatus(harness.manager, task.id, "completed");
+
+      assert.equal(repository.nonAtomicTerminalWrites.length, 0);
+      assert.equal(repository.atomicTerminalWrites.length, 1);
+      const [atomic] = repository.atomicTerminalWrites;
+      assert.equal(atomic.task.id, task.id);
+      assert.equal(atomic.task.status, "completed");
+      assert.equal(atomic.event.type, "task.terminal");
+      assert.equal(atomic.event.payload.status, "completed");
+      assert.deepEqual(atomic.event.payload.result, final.result);
+      assert.deepEqual(atomic.event.payload.error, final.error);
+
+      const events = await harness.repository.listEvents(task.id);
+      const terminalEvents = events.filter((event) => event.type === "task.terminal");
+      assert.equal(terminalEvents.length, 1);
+      const latest = await harness.manager.events.latestSequence(task.id);
+      assert.equal(terminalEvents[0].sequence, latest);
+
+      await withHttpApp(harness, async (baseUrl) => {
+        assert.equal(
+          await fetchStatus(`${baseUrl}/api/tasks/${task.id}/events?after=${latest}`),
+          204,
+        );
+
+        const partial = await fetch(
+          `${baseUrl}/api/tasks/${task.id}/events?after=${latest - 1}`,
+        );
+        assert.equal(partial.status, 200);
+        const partialFrames = parseSseText(await partial.text());
+        assert.equal(partialFrames.length, 1);
+        assert.equal(partialFrames[0].event, "task.terminal");
+        assert.equal(partialFrames[0].data.payload.status, "completed");
+
+        const full = await fetch(`${baseUrl}/api/tasks/${task.id}/events?after=0`);
+        assert.equal(full.status, 200);
+        const fullFrames = parseSseText(await full.text());
+        assert.equal(
+          fullFrames.filter((frame) => frame.event === "task.terminal").length,
+          1,
+        );
+      });
+    });
+  });
+
   test("five-connection limit per task", async () => {
     const hold = deferred();
     await withHarness(5043, { agentOptions: { hold: hold.promise } }, async (harness) => {
@@ -1159,6 +1240,109 @@ describe("Approval workflow", () => {
     });
   });
 
+  test("approval expiration during resolution denies the action", async () => {
+    let nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const now = () => new Date(nowMs);
+    const gate = deferred();
+    let gateOnce = true;
+    class GatedApprovalRepository extends InMemoryTaskRepository {
+      async getApproval(taskId, approvalId) {
+        const record = await super.getApproval(taskId, approvalId);
+        if (gateOnce) {
+          gateOnce = false;
+          await gate.promise;
+        }
+        return record;
+      }
+    }
+    const repository = new GatedApprovalRepository();
+    const config = { ...makeServerConfig(5081), approvalTimeoutMs: 5000 };
+    const agent = makeFakeAgent({ action: approvalAction, requiresApproval: true });
+    await withHarness(
+      5081,
+      { repository, config, runAgent: agent.run, now },
+      async ({ manager }) => {
+        const task = await manager.createTask("Expiring approval");
+        const waiting = await waitForTaskStatus(manager, task.id, "awaiting_approval");
+        const approvalId = waiting.pendingApproval.approvalId;
+
+        const resolution = manager.resolveApproval(task.id, approvalId, true).then(
+          () => ({ approved: true }),
+          (error) => ({ approved: false, error }),
+        );
+        await waitFor(() => gateOnce === false, "approval read gate");
+        nowMs += 6000;
+        gate.resolve();
+
+        const outcome = await resolution;
+        assert.equal(outcome.approved, false);
+        assert.equal(outcome.error.code, "CONFLICT");
+
+        const stored = await repository.getApproval(task.id, approvalId);
+        assert.ok(stored.resolvedAt);
+        assert.equal(stored.approved, false);
+        const events = await repository.listEvents(task.id);
+        assert.ok(
+          events.some(
+            (event) => event.type === "approval.resolved" && event.payload.approved === false,
+          ),
+        );
+        const final = await waitForTaskStatus(manager, task.id, ["failed", "cancelled"]);
+        assert.notEqual(final.status, "completed");
+        await waitFor(
+          () => agent.calls.authorizations.length > 0,
+          "authorization decision",
+        );
+        assert.equal(agent.calls.authorizations.at(-1).approved, false);
+      },
+    );
+  });
+
+  test("cancellation during approval resolution denies the action", async () => {
+    const gate = deferred();
+    let gateOnce = true;
+    class GatedApprovalRepository extends InMemoryTaskRepository {
+      async getApproval(taskId, approvalId) {
+        const record = await super.getApproval(taskId, approvalId);
+        if (gateOnce) {
+          gateOnce = false;
+          await gate.promise;
+        }
+        return record;
+      }
+    }
+    const repository = new GatedApprovalRepository();
+    const agent = makeFakeAgent({ action: approvalAction, requiresApproval: true });
+    await withHarness(5083, { repository, runAgent: agent.run }, async ({ manager }) => {
+      const task = await manager.createTask("Cancelled approval");
+      const waiting = await waitForTaskStatus(manager, task.id, "awaiting_approval");
+      const approvalId = waiting.pendingApproval.approvalId;
+
+      const resolution = manager.resolveApproval(task.id, approvalId, true).then(
+        () => ({ approved: true }),
+        (error) => ({ approved: false, error }),
+      );
+      await waitFor(() => gateOnce === false, "approval read gate");
+      await manager.cancelTask(task.id);
+      gate.resolve();
+
+      const outcome = await resolution;
+      assert.equal(outcome.approved, false);
+      assert.equal(outcome.error.code, "CONFLICT");
+
+      const final = await waitForTaskStatus(manager, task.id, "cancelled");
+      assert.equal(final.status, "cancelled");
+      await waitFor(
+        () => agent.calls.authorizations.length > 0,
+        "authorization decision",
+      );
+      assert.equal(agent.calls.authorizations.at(-1).approved, false);
+      const stored = await repository.getApproval(task.id, approvalId);
+      assert.ok(stored.resolvedAt);
+      assert.equal(stored.approved, false);
+    });
+  });
+
   test("non-consequential actions do not request approval", async () => {
     const agent = makeFakeAgent({ action: approvalAction, requiresApproval: false });
     await withHarness(5057, { runAgent: agent.run }, async ({ manager, repository }) => {
@@ -1208,6 +1392,72 @@ describe("Screenshots and security", () => {
       assert.equal(stored.length, 20);
       assert.equal(agent.calls.screenshots.length, 25);
     });
+  });
+
+  test("task-history eviction removes physical screenshot artifacts", async () => {
+    const agent = makeFakeAgent({ screenshot: true });
+    await withHarness(5079, { runAgent: agent.run }, async (harness) => {
+      let firstId;
+      let firstFile;
+      for (let index = 0; index < 101; index += 1) {
+        const task = await harness.manager.createTask(`Eviction ${index}`);
+        await waitForTaskStatus(harness.manager, task.id, "completed");
+        if (index === 0) {
+          firstId = task.id;
+          const record = (await harness.repository.listScreenshots()).find(
+            (item) => item.reference.taskId === firstId,
+          );
+          assert.ok(record);
+          firstFile = path.join(harness.config.screenshotDirectory, record.fileName);
+          assert.equal(await fileExists(firstFile), true);
+        }
+      }
+
+      await waitFor(
+        async () => (await harness.repository.getTask(firstId)) === null,
+        "evicted task removal",
+      );
+      await waitFor(async () => !(await fileExists(firstFile)), "evicted artifact deletion");
+
+      const remaining = await harness.repository.listScreenshots();
+      assert.equal(remaining.length, 100);
+      assert.ok(remaining.every((record) => record.reference.taskId !== firstId));
+      for (const record of remaining) {
+        assert.ok(await harness.repository.getTask(record.reference.taskId));
+      }
+    });
+  });
+
+  test("failed artifact deletion retains metadata for storage accounting", async () => {
+    const repository = new InMemoryTaskRepository();
+    const task = makeTaskRecord();
+    await repository.createTask(task);
+    const directory = `runtime/screenshots-unlink-${randomUUID()}`;
+    const store = new ScreenshotStore(directory, repository, async () => {});
+    const screenshotId = randomUUID();
+    const fileName = `${task.id}-${screenshotId}.jpg`;
+    await repository.putScreenshot({
+      reference: {
+        taskId: task.id,
+        screenshotId,
+        capturedAt: new Date().toISOString(),
+        mimeType: "image/jpeg",
+        byteLength: 10,
+        retrievalUrl: `/api/tasks/${task.id}/screenshots/${screenshotId}`,
+      },
+      fileName,
+    });
+    // A directory at the artifact path makes unlink fail with a non-ENOENT
+    // error on both Windows and POSIX.
+    await mkdir(path.join(directory, fileName), { recursive: true });
+    try {
+      await assert.rejects(store.removeTaskArtifacts(task.id), /Unable to remove/);
+      const stored = await repository.listScreenshots();
+      assert.equal(stored.length, 1);
+      assert.equal(stored[0].reference.screenshotId, screenshotId);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test("oversized screenshots are rejected without creating references", async () => {

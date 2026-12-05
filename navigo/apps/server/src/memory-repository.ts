@@ -97,10 +97,23 @@ export class InMemoryTaskRepository implements TaskRepository {
     for (const [key, value] of this.approvals) {
       if (value.taskId === taskId) this.approvals.delete(key);
     }
-    for (const [key, value] of this.screenshots) {
-      if (value.reference.taskId === taskId) this.screenshots.delete(key);
+    // Notify before discarding screenshot metadata so listeners can resolve
+    // physical artifact names while the records are still available.
+    let reclamationFailed = false;
+    for (const listener of this.evictionListeners) {
+      try {
+        await listener(taskId);
+      } catch {
+        reclamationFailed = true;
+      }
     }
-    for (const listener of this.evictionListeners) listener(taskId);
+    // Retain metadata when external cleanup failed so orphaned bytes remain
+    // visible to storage accounting and can be retried by pruneMissingTasks.
+    if (!reclamationFailed) {
+      for (const [key, value] of this.screenshots) {
+        if (value.reference.taskId === taskId) this.screenshots.delete(key);
+      }
+    }
   }
 
   async putApproval(record: StoredApproval): Promise<void> {

@@ -80,9 +80,10 @@ export class TaskManager {
     }));
     this.runAgent = options.runAgent ?? defaultRunAgent;
     this.events = new EventHub(options.repository);
-    options.repository.onTaskEvicted?.((taskId) => {
+    options.repository.onTaskEvicted?.(async (taskId) => {
       this.events.forget(taskId);
       this.mutationChains.delete(taskId);
+      await this.screenshots.removeTaskArtifacts(taskId);
     });
     this.screenshots = new ScreenshotStore(
       options.config.screenshotDirectory,
@@ -175,24 +176,83 @@ export class TaskManager {
     if (!runtime || !wait || task.status !== "awaiting_approval" || wait.pending.approvalId !== approvalId) {
       throw new TaskManagerError("CONFLICT", "Approval is stale, mismatched, or not pending for this task.");
     }
-    if (Date.parse(wait.pending.expiresAt) <= this.now().getTime()) {
-      this.settleApproval(runtime, false);
-      throw new TaskManagerError("CONFLICT", "Approval request has expired.");
+
+    const initialBlock = this.approvalBlockedReason(runtime, wait, approvalId);
+    if (initialBlock) {
+      await this.rejectPendingApproval(runtime, initialBlock);
+      throw new TaskManagerError("CONFLICT", initialBlock);
     }
-    const stored = await this.options.repository.getApproval(taskId, approvalId);
+
+    let stored: Awaited<ReturnType<TaskRepository["getApproval"]>>;
+    try {
+      stored = await this.options.repository.getApproval(taskId, approvalId);
+    } catch {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", "Approval state could not be read.");
+    }
     if (!stored || stored.resolvedAt !== null) {
+      this.settleApproval(runtime, false);
       throw new TaskManagerError("CONFLICT", "Approval has already been resolved or is unavailable.");
     }
+
+    // Revalidate after the asynchronous read: the request may have expired,
+    // been cancelled, or been replaced while the repository was consulted.
+    const blockedBeforePersist = this.approvalBlockedReason(runtime, wait, approvalId);
+    if (blockedBeforePersist) {
+      await this.rejectPendingApproval(runtime, blockedBeforePersist);
+      throw new TaskManagerError("CONFLICT", blockedBeforePersist);
+    }
+
     const resolvedAt = this.now().toISOString();
-    const updated = await this.options.repository.resolveApproval(taskId, approvalId, approved, resolvedAt);
-    if (!updated) throw new TaskManagerError("CONFLICT", "Approval has already been resolved.");
-    await this.publish(taskId, {
-      type: "approval.resolved",
-      timestamp: resolvedAt,
-      payload: { approvalId, approved, reason: approved ? null : "User rejected the requested action." },
-    });
+    let updated: boolean;
+    try {
+      updated = await this.options.repository.resolveApproval(taskId, approvalId, approved, resolvedAt);
+    } catch {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", "Approval state could not be persisted.");
+    }
+    if (!updated) {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", "Approval has already been resolved.");
+    }
+
+    const blockedAfterPersist = this.approvalBlockedReason(runtime, wait, approvalId);
+    if (blockedAfterPersist) {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", blockedAfterPersist);
+    }
+
+    const reason = approved ? null : "User rejected the requested action.";
+    try {
+      await this.publish(taskId, {
+        type: "approval.resolved",
+        timestamp: resolvedAt,
+        payload: { approvalId, approved, reason },
+      });
+    } catch {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", "Approval resolution event could not be published.");
+    }
+
+    // Final authorization boundary: authorize only if the same pending
+    // approval is still valid immediately before the agent is released.
+    const blockedAtBoundary = this.approvalBlockedReason(runtime, wait, approvalId);
+    if (blockedAtBoundary) {
+      this.settleApproval(runtime, false);
+      throw new TaskManagerError("CONFLICT", blockedAtBoundary);
+    }
     this.settleApproval(runtime, approved);
     return (await this.options.repository.getTask(taskId)) ?? task;
+  }
+
+  private approvalBlockedReason(runtime: Runtime, wait: ApprovalWait, approvalId: string): string | null {
+    if (runtime.approval !== wait || wait.settled) return "Approval is no longer pending.";
+    if (wait.pending.approvalId !== approvalId) return "Approval does not match the pending request.";
+    if (runtime.controller.signal.aborted) return "Task was cancelled.";
+    if (Date.parse(wait.pending.expiresAt) <= this.now().getTime()) {
+      return "Approval request has expired.";
+    }
+    return null;
   }
 
   async shutdown(timeoutMs = 15_000): Promise<void> {
@@ -202,15 +262,21 @@ export class TaskManager {
     runtime.controller.abort();
     void this.rejectPendingApproval(runtime, "Server is shutting down.");
     if (runtime.sessionReady && runtime.session) {
-      await Promise.race([
-        runtime.session.close().catch(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
+      await this.withTimeout(runtime.session.close().catch(() => {}), timeoutMs);
     }
-    await Promise.race([
-      runtime.completion,
-      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-    ]);
+    await this.withTimeout(runtime.completion, timeoutMs);
+  }
+
+  private async withTimeout(operation: Promise<unknown>, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([operation.then(() => undefined, () => undefined), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async execute(runtime: Runtime): Promise<void> {
@@ -494,34 +560,48 @@ export class TaskManager {
       return;
     }
     if (!TERMINAL.has(existing.status)) {
-      await this.transition(runtime.taskId, status, {
-        completedAt: this.now().toISOString(),
-        pendingApproval: null,
-        result,
-        error,
-      }).catch(async () => {
+      const completedAt = this.now().toISOString();
+      try {
+        // Persist the authoritative terminal snapshot and the single
+        // task.terminal event atomically so a reconnect can never observe a
+        // terminal status without its terminal event (or vice versa).
+        await this.mutateTask(runtime.taskId, (task) => {
+          if (TERMINAL.has(task.status)) return task;
+          return {
+            ...task,
+            status,
+            completedAt,
+            pendingApproval: null,
+            result,
+            error,
+          };
+        }, {
+          type: "task.terminal",
+          timestamp: completedAt,
+          payload: { status, result, error },
+        });
+      } catch {
+        // Last-resort fail-closed path: persist the terminal snapshot and
+        // best-effort publish the single terminal event.
         const latest = await this.options.repository.getTask(runtime.taskId).catch(() => null);
         if (latest && !TERMINAL.has(latest.status)) {
-          await this.options.repository.updateTask({ ...latest, status, completedAt: this.now().toISOString(), pendingApproval: null, result, error });
+          const fallbackAt = this.now().toISOString();
+          await this.options.repository.updateTask({
+            ...latest,
+            status,
+            completedAt: fallbackAt,
+            pendingApproval: null,
+            result,
+            error,
+          }).catch(() => {});
+          await this.publish(runtime.taskId, {
+            type: "task.terminal",
+            timestamp: fallbackAt,
+            payload: { status, result, error },
+          }).catch(() => {});
         }
-      });
+      }
     }
-    const finalTask = await this.options.repository.getTask(runtime.taskId).catch(() => null);
-    if (finalTask && finalTask.status !== status) {
-      await this.options.repository.updateTask({
-        ...finalTask,
-        status,
-        completedAt: this.now().toISOString(),
-        pendingApproval: null,
-        result,
-        error,
-      }).catch(() => {});
-    }
-    await this.publish(runtime.taskId, {
-      type: "task.terminal",
-      timestamp: this.now().toISOString(),
-      payload: { status, result, error },
-    }).catch(() => {});
     if (this.active === runtime) this.active = null;
   }
 

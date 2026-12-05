@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { AgentScreenshot, ScreenshotReference } from "@repo/shared";
-import type { TaskRepository } from "./repository.js";
+import type { StoredScreenshot, TaskRepository } from "./repository.js";
 
 const MAX_PER_TASK = 20;
 const MAX_PER_FILE = 2 * 1024 * 1024;
@@ -46,25 +46,23 @@ export class ScreenshotStore {
       );
       const currentTask = records.filter((record) => record.reference.taskId === taskId);
       let usedBytes = records.reduce((sum, record) => sum + record.reference.byteLength, 0);
-      const evict = async (record: (typeof records)[number]): Promise<void> => {
-        await unlink(this.resolveKnownName(record.fileName)).catch(() => {});
-        await this.repository.deleteScreenshot(record.reference.taskId, record.reference.screenshotId);
+      const evict = async (record: (typeof records)[number]): Promise<boolean> => {
+        if (!(await this.reclaimArtifact(record))) return false;
         usedBytes -= record.reference.byteLength;
         const recordIndex = records.indexOf(record);
         if (recordIndex >= 0) records.splice(recordIndex, 1);
         const taskIndex = currentTask.indexOf(record);
         if (taskIndex >= 0) currentTask.splice(taskIndex, 1);
+        return true;
       };
 
       while (currentTask.length >= MAX_PER_TASK) {
         const oldest = currentTask[0];
-        if (oldest) await evict(oldest);
+        if (!oldest || !(await evict(oldest))) return;
       }
       while (usedBytes + screenshot.bytes.byteLength > MAX_TOTAL_BYTES && records.length > 0) {
-        const oldest = records.shift();
-        if (oldest) {
-          await evict(oldest);
-        }
+        const oldest = records[0];
+        if (!oldest || !(await evict(oldest))) return;
       }
       if (usedBytes + screenshot.bytes.byteLength > MAX_TOTAL_BYTES) return;
 
@@ -110,19 +108,40 @@ export class ScreenshotStore {
   }
 
   async removeTaskArtifacts(taskId: string): Promise<void> {
+    let failed = false;
     for (const stored of await this.repository.listScreenshots()) {
       if (stored.reference.taskId !== taskId) continue;
-      await unlink(this.resolveKnownName(stored.fileName)).catch(() => {});
-      await this.repository.deleteScreenshot(taskId, stored.reference.screenshotId);
+      if (!(await this.reclaimArtifact(stored))) failed = true;
+    }
+    if (failed) {
+      throw new Error("Unable to remove one or more screenshot artifacts.");
     }
   }
 
   async pruneMissingTasks(): Promise<void> {
     for (const stored of await this.repository.listScreenshots()) {
       if (await this.repository.getTask(stored.reference.taskId)) continue;
-      await unlink(this.resolveKnownName(stored.fileName)).catch(() => {});
-      await this.repository.deleteScreenshot(stored.reference.taskId, stored.reference.screenshotId);
+      await this.reclaimArtifact(stored);
     }
+  }
+
+  /**
+   * Deletes the physical file and its metadata only when reclamation succeeds.
+   * A missing file is treated as already reclaimed; any other failure keeps the
+   * metadata so the bytes remain visible to storage accounting and can be
+   * retried later.
+   */
+  private async reclaimArtifact(stored: StoredScreenshot): Promise<boolean> {
+    try {
+      await unlink(this.resolveKnownName(stored.fileName));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    await this.repository.deleteScreenshot(
+      stored.reference.taskId,
+      stored.reference.screenshotId,
+    );
+    return true;
   }
 
   private resolveKnownName(fileName: string): string {
