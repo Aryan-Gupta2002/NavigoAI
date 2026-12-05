@@ -8,7 +8,8 @@
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "check-types": "turbo run check-types",
     "test": "turbo run test",
-    "agent": "node --env-file=.env packages/agent/dist/cli.js"
+    "agent": "node --env-file=.env packages/agent/dist/cli.js",
+    "server": "npm run build && node --env-file=.env apps/server/dist/server.js"
   },
   "devDependencies": {
     "prettier": "3.9.6",

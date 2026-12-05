@@ -38,3 +38,5 @@ yarn-error.log*
 *.pem
 
 opencode.json
+apps/server/runtime/
+.npm-cache/

@@ -1,0 +1,40 @@
+{
+  "name": "@repo/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./router": {
+      "types": "./dist/router.d.ts",
+      "import": "./dist/router.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "check-types": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "node --test test/*.test.mjs",
+    "dev": "npm run build && node --watch --env-file=../../.env dist/server.js",
+    "start": "node --env-file=../../.env dist/server.js"
+  },
+  "dependencies": {
+    "@repo/agent": "*",
+    "@repo/browser": "*",
+    "@repo/shared": "*",
+    "@trpc/server": "^11.36.3",
+    "express": "^5.3.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@repo/typescript-config": "*",
+    "@types/express": "^5.0.6",
+    "@types/node": "26.4.1",
+    "typescript": "7.0.2"
+  }
+}
